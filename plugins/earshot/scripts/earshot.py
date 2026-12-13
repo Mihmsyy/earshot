@@ -222,12 +222,6 @@ def for_speech(text: str, cfg: dict) -> str:
     return trim(text, limit)
 
 
-def speak_limit(cfg: dict) -> int:
-    """The `trim` limit for this config: 0 (unlimited) when `truncate` is off,
-    so flipping it back on finds max_chars right where it was left."""
-    return int(cfg.get("max_chars") or 0) if cfg.get("truncate", True) else 0
-
-
 # ------------------------------------------------------------ transcript
 
 TAIL_BYTES = 1_000_000
