@@ -6,7 +6,8 @@ start typing again, it stops mid-sentence.
 This repository is both the plugin and its marketplace: `.claude-plugin/marketplace.json`
 at the root lists the one plugin under `plugins/earshot`.
 
-**macOS only.** Out of the box it drives the built-in `say` command and needs
+**macOS only**, and it runs on the `python3` macOS ships (3.9) as well as a
+newer one. Out of the box it drives the built-in `say` command and needs
 nothing installed. For a voice worth listening to, switch the engine to
 [Kokoro](#a-voice-worth-listening-to): local, neural, offline, free.
 
@@ -212,7 +213,13 @@ Past that you would be replacing `say` with a local neural engine.
 - You hear the last message, so an answer delivered entirely as a code block or
   a table has nothing left to say and stays silent.
 - `max_chars` truncates rather than summarises. A 3,000-word answer is not
-  something you want read to you anyway.
+  something you want read to you anyway -- `earshot full` if you disagree.
+- With `narrate` on, the **first aside of a turn is usually dropped**: the
+  transcript has not been written by the time the first tool call ends, and by
+  the second one a newer aside has replaced it. Later asides are spoken, and
+  they are current rather than lagging.
+- `debug` logs the whole hook payload, which includes the full text of the
+  answer, to `~/.earshot/earshot.log`. Fine for a session; off by default.
 
 ## License
 
