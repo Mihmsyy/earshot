@@ -50,12 +50,18 @@ It installs **off**. Switch it on:
 `/earshot` on its own prints the current state. Also `off`, `toggle`, `status`,
 `hush`, `test`, `voices`, and `set <key> <value>`.
 
-By default a long answer is cut at `max_chars`. To hear all of it:
+A long answer is cut at `max_chars` by default. Three ways to handle one:
 
 ```
-earshot full      # speak entire answers
-earshot brief     # back to cutting at max_chars, which was never lost
+earshot brief     # cut at max_chars (default)
+earshot summary   # the lead sentence of each paragraph, under max_chars
+earshot full      # speak the whole thing
 ```
+
+`summary` is extractive -- no model, no latency, no cost. It takes each
+paragraph's first sentence, in order, and fills with second sentences while
+they fit, leaning on the fact that a paragraph usually states its point before
+supporting it. `max_chars` is kept whichever mode you are in.
 
 The plugin also ships a **change-voice** skill, so in any session you can just
 ask -- "give me a British man, a bit slower" -- and Claude knows the voice
@@ -132,7 +138,8 @@ One global key, instant silence, no dependencies.
 | `voice` | system voice | A name from `earshot voices`. |
 | `rate` | `190` | Words per minute. |
 | `max_chars` | `700` | Stop after this much, at a sentence boundary. |
-| `truncate` | `true` | `false` speaks the whole answer; `max_chars` is kept either way. |
+| `long` | `trim` | Past `max_chars`: `trim`, `summary`, or `full`. |
+| `truncate` | `true` | Legacy; `false` still reads as `"long": "full"`. |
 | `narrate` | `false` | Also speak the mid-turn asides. |
 | `narrate_chars` | `200` | Asides are cut shorter than answers. |
 | `skip_code` | `true` | Drop code blocks rather than read them. |
@@ -213,7 +220,8 @@ Past that you would be replacing `say` with a local neural engine.
 - You hear the last message, so an answer delivered entirely as a code block or
   a table has nothing left to say and stays silent.
 - `max_chars` truncates rather than summarises. A 3,000-word answer is not
-  something you want read to you anyway -- `earshot full` if you disagree.
+  something you want read to you anyway -- `earshot summary` or `earshot full`
+  if you disagree.
 - With `narrate` on, the **first aside of a turn is usually dropped**: the
   transcript has not been written by the time the first tool call ends, and by
   the second one a newer aside has replaced it. Later asides are spoken, and

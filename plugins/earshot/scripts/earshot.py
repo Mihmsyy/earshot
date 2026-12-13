@@ -4,7 +4,8 @@
 One file, two jobs:
 
   hooks   speak-hook / hush-hook  are wired to Stop and UserPromptSubmit.
-  cli     on / off / toggle / narrate / full / brief / status / voices /
+  cli     on / off / toggle / narrate / full / brief / summary / status /
+          voices /
           set / test
           are for humans.
 
@@ -40,7 +41,8 @@ DEFAULTS = {
     "max_chars": 700,       # stop speaking past this, at a sentence boundary
     "narrate": False,       # also speak the mid-turn preambles
     "narrate_chars": 200,   # they are asides; keep them short
-    "truncate": True,       # False speaks the whole answer; max_chars is kept either way
+    "long": "trim",         # what to do past max_chars: trim / full / summary
+    "truncate": True,       # legacy: false still means "long": "full"
     "shorten_paths": True,  # /Users/me/src/thing.py -> "thing.py"
     "skip_code": True,      # drop fenced blocks instead of reading them
     "engine": "say",        # "say" (macOS built-in) or "kokoro" (local neural)
@@ -54,6 +56,7 @@ BOOLS = {"enabled", "shorten_paths", "skip_code", "debug", "truncate", "narrate"
 INTS = {"rate", "max_chars", "narrate_chars"}
 FLOATS = {"wait_secs", "kokoro_speed"}
 ENGINES = ("say", "kokoro")
+LONG_MODES = ("trim", "full", "summary")
 TRUTHY = ("1", "true", "yes", "on")
 FALSEY = ("0", "false", "no", "off")
 
@@ -157,6 +160,66 @@ def trim(text: str, limit: int) -> str:
             return head[: cut + 1].strip()
     cut = head.rfind(" ")
     return (head[:cut] if cut > 0 else head).strip()
+
+
+SENTENCE = re.compile(r"(?<=[.!?])\s+")
+
+
+def sentences(block: str) -> list[str]:
+    return [s for s in SENTENCE.split(block.strip()) if s.strip()]
+
+
+def summarize(text: str, limit: int) -> str:
+    """The lead sentence of each paragraph, in order, then fill.
+
+    Extractive on purpose: no model, no latency, no cost. It leans on the
+    shape these answers already have -- a paragraph states its point first
+    and then supports it -- so the first sentence of each is usually the
+    whole argument in outline.
+    """
+    blocks = [b for b in re.split(r"\n\s*\n", text) if b.strip()]
+    if not blocks:
+        return ""
+    per_block = [sentences(b) for b in blocks]
+
+    picked = [b[0] for b in per_block if b]
+    out = " ".join(picked)
+    if limit <= 0 or len(out) >= limit * 0.6:
+        return trim(out, limit)
+
+    # Room to spare: add each paragraph's next sentence, still in order, until
+    # one more would not fit. A summary that stops short of the budget is just
+    # a worse summary.
+    depth = 1
+    while depth < max(len(b) for b in per_block):
+        grown = []
+        for block in per_block:
+            grown.extend(block[: depth + 1])
+        candidate = " ".join(grown)
+        if len(candidate) > limit:
+            break
+        out, depth = candidate, depth + 1
+    return trim(out, limit)
+
+
+def long_mode(cfg: dict) -> str:
+    mode = str(cfg.get("long") or "trim").lower()
+    if mode not in LONG_MODES:
+        mode = "trim"
+    # A config written before `long` existed only says truncate: false.
+    if mode == "trim" and not cfg.get("truncate", True):
+        return "full"
+    return mode
+
+
+def for_speech(text: str, cfg: dict) -> str:
+    mode = long_mode(cfg)
+    limit = int(cfg.get("max_chars") or 0)
+    if mode == "full":
+        return text
+    if mode == "summary" and limit and len(text) > limit:
+        return summarize(text, limit)
+    return trim(text, limit)
 
 
 def speak_limit(cfg: dict) -> int:
@@ -584,7 +647,7 @@ def speak_hook() -> int:
     if uuid and marked(LASTFILE) == uuid:
         return 0
 
-    text = trim(clean(raw, cfg), speak_limit(cfg))
+    text = for_speech(clean(raw, cfg), cfg)
     if not text:
         return 0
 
@@ -655,10 +718,13 @@ def show(cfg: dict) -> None:
     else:
         print(f"  voice        {cfg.get('voice') or '(system default)'}")
         print(f"  rate         {cfg.get('rate')} wpm")
-    if cfg.get("truncate", True):
-        print(f"  mode         BRIEF (cuts at max_chars={cfg.get('max_chars')})")
-    else:
-        print(f"  mode         FULL (speaks entire answers; max_chars={cfg.get('max_chars')} saved)")
+    mode = long_mode(cfg)
+    limit = cfg.get("max_chars")
+    print("  long answers " + {
+        "trim": f"BRIEF (cut at {limit} chars)",
+        "full": f"FULL (spoken whole; {limit} saved)",
+        "summary": f"SUMMARY (lead sentences, under {limit} chars)",
+    }[mode])
     print(f"  narrate      {'on' if cfg.get('narrate') else 'off'}"
           + (f" (<= {cfg.get('narrate_chars')} chars)" if cfg.get("narrate") else ""))
     print(f"  skip_code    {cfg.get('skip_code')}")
@@ -701,13 +767,15 @@ def main(argv: list[str]) -> int:
                               if cfg["narrate"] else "off: only the final answer"))
         return 0
 
-    if cmd in ("full", "brief"):
-        cfg["truncate"] = (cmd == "brief")
+    if cmd in ("full", "brief", "summary"):
+        cfg["long"] = {"full": "full", "brief": "trim", "summary": "summary"}[cmd]
+        cfg["truncate"] = cfg["long"] != "full"  # keep the legacy key honest
         save(cfg)
-        if cfg["truncate"]:
-            print(f"earshot is BRIEF: truncating at {cfg.get('max_chars')} chars")
-        else:
-            print("earshot is FULL: speaking entire answers")
+        print({
+            "trim": f"BRIEF: long answers cut at {cfg.get('max_chars')} chars",
+            "full": "FULL: long answers spoken in full",
+            "summary": f"SUMMARY: long answers reduced to under {cfg.get('max_chars')} chars",
+        }[cfg["long"]])
         return 0
 
     if cmd == "status":
@@ -765,6 +833,12 @@ def main(argv: list[str]) -> int:
             except ValueError:
                 print(f"{key} wants a number", file=sys.stderr)
                 return 2
+        elif key == "long":
+            if value.lower() not in LONG_MODES:
+                print(f"long must be one of: {', '.join(LONG_MODES)}", file=sys.stderr)
+                return 2
+            cfg[key] = value.lower()
+            cfg["truncate"] = cfg[key] != "full"
         elif key == "engine":
             value = value.lower()
             if value not in ENGINES:
@@ -807,7 +881,7 @@ def main(argv: list[str]) -> int:
 
     if cmd == "test":
         text = " ".join(rest) or "earshot is working. This is how Claude will sound."
-        speak(trim(clean(text, cfg), speak_limit(cfg)), cfg)
+        speak(for_speech(clean(text, cfg), cfg), cfg)
         print("speaking...")
         return 0
 
