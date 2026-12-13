@@ -4,7 +4,8 @@
 One file, two jobs:
 
   hooks   speak-hook / hush-hook  are wired to Stop and UserPromptSubmit.
-  cli     on / off / toggle / status / voices / set / test  are for humans.
+  cli     on / off / toggle / full / brief / status / voices / set / test
+          are for humans.
 
 State lives in ~/.earshot (override with EARSHOT_HOME).
 """
@@ -31,6 +32,7 @@ DEFAULTS = {
     "voice": None,          # None = system voice; see `earshot voices`
     "rate": 190,            # words per minute
     "max_chars": 700,       # stop speaking past this, at a sentence boundary
+    "truncate": True,       # False speaks the whole answer; max_chars is kept either way
     "shorten_paths": True,  # /Users/me/src/thing.py -> "thing.py"
     "skip_code": True,      # drop fenced blocks instead of reading them
     "engine": "say",        # "say" (macOS built-in) or "kokoro" (local neural)
@@ -40,10 +42,12 @@ DEFAULTS = {
     "debug": False,         # log the raw hook payload
 }
 
-BOOLS = {"enabled", "shorten_paths", "skip_code", "debug"}
+BOOLS = {"enabled", "shorten_paths", "skip_code", "debug", "truncate"}
 INTS = {"rate", "max_chars"}
 FLOATS = {"wait_secs", "kokoro_speed"}
 ENGINES = ("say", "kokoro")
+TRUTHY = ("1", "true", "yes", "on")
+FALSEY = ("0", "false", "no", "off")
 
 
 # ---------------------------------------------------------------- config
@@ -145,6 +149,12 @@ def trim(text: str, limit: int) -> str:
             return head[: cut + 1].strip()
     cut = head.rfind(" ")
     return (head[:cut] if cut > 0 else head).strip()
+
+
+def speak_limit(cfg: dict) -> int:
+    """The `trim` limit for this config: 0 (unlimited) when `truncate` is off,
+    so flipping it back on finds max_chars right where it was left."""
+    return int(cfg.get("max_chars") or 0) if cfg.get("truncate", True) else 0
 
 
 # ------------------------------------------------------------ transcript
@@ -491,7 +501,7 @@ def speak_hook() -> int:
         return 0
     uuid, raw = found
 
-    text = trim(clean(raw, cfg), int(cfg.get("max_chars") or 0))
+    text = trim(clean(raw, cfg), speak_limit(cfg))
     if not text:
         return 0
 
@@ -523,7 +533,10 @@ def show(cfg: dict) -> None:
     else:
         print(f"  voice        {cfg.get('voice') or '(system default)'}")
         print(f"  rate         {cfg.get('rate')} wpm")
-    print(f"  max_chars    {cfg.get('max_chars')}")
+    if cfg.get("truncate", True):
+        print(f"  mode         BRIEF (cuts at max_chars={cfg.get('max_chars')})")
+    else:
+        print(f"  mode         FULL (speaks entire answers; max_chars={cfg.get('max_chars')} saved)")
     print(f"  skip_code    {cfg.get('skip_code')}")
     print(f"  shorten_paths {cfg.get('shorten_paths')}")
     print(f"  config       {CONFIG}")
@@ -546,6 +559,15 @@ def main(argv: list[str]) -> int:
         print(f"earshot is {'on' if cfg['enabled'] else 'off'}")
         if not cfg["enabled"]:
             hush()
+        return 0
+
+    if cmd in ("full", "brief"):
+        cfg["truncate"] = (cmd == "brief")
+        save(cfg)
+        if cfg["truncate"]:
+            print(f"earshot is BRIEF: truncating at {cfg.get('max_chars')} chars")
+        else:
+            print("earshot is FULL: speaking entire answers")
         return 0
 
     if cmd == "status":
@@ -591,7 +613,12 @@ def main(argv: list[str]) -> int:
             print(f"unknown key {key!r}; try: {', '.join(sorted(DEFAULTS))}", file=sys.stderr)
             return 2
         if key in BOOLS:
-            cfg[key] = value.lower() in ("1", "true", "yes", "on")
+            # Anything unrecognised used to read as False, so a typo quietly
+            # turned a setting off and said it had worked.
+            if value.lower() not in TRUTHY + FALSEY:
+                print(f"{key} wants on or off, not {value!r}", file=sys.stderr)
+                return 2
+            cfg[key] = value.lower() in TRUTHY
         elif key in INTS or key in FLOATS:
             try:
                 cfg[key] = int(value) if key in INTS else float(value)
@@ -640,7 +667,7 @@ def main(argv: list[str]) -> int:
 
     if cmd == "test":
         text = " ".join(rest) or "earshot is working. This is how Claude will sound."
-        speak(trim(clean(text, cfg), int(cfg.get("max_chars") or 0)), cfg)
+        speak(trim(clean(text, cfg), speak_limit(cfg)), cfg)
         print("speaking...")
         return 0
 

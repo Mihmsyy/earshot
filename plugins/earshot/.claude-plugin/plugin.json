@@ -1,7 +1,7 @@
 {
   "name": "earshot",
   "description": "Speaks Claude's answer out loud when it finishes a turn, and shuts up the moment you start typing again.",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "author": {
     "name": "Mih Msy"
   },

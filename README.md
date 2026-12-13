@@ -49,6 +49,17 @@ It installs **off**. Switch it on:
 `/earshot` on its own prints the current state. Also `off`, `toggle`, `status`,
 `hush`, `test`, `voices`, and `set <key> <value>`.
 
+By default a long answer is cut at `max_chars`. To hear all of it:
+
+```
+earshot full      # speak entire answers
+earshot brief     # back to cutting at max_chars, which was never lost
+```
+
+The plugin also ships a **change-voice** skill, so in any session you can just
+ask -- "give me a British man, a bit slower" -- and Claude knows the voice
+codes and which engine they apply to.
+
 Toggling through a slash command costs a model turn. For an instant switch, put
 the script on your `PATH`:
 
@@ -88,6 +99,7 @@ and every one exits 0 even when it fails. Failures land in `~/.earshot/earshot.l
 | `voice` | system voice | A name from `earshot voices`. |
 | `rate` | `190` | Words per minute. |
 | `max_chars` | `700` | Stop after this much, at a sentence boundary. |
+| `truncate` | `true` | `false` speaks the whole answer; `max_chars` is kept either way. |
 | `skip_code` | `true` | Drop code blocks rather than read them. |
 | `shorten_paths` | `true` | `/Users/me/src/thing.py` → "thing.py". |
 | `kokoro_voice` | `af_heart` | One of 54; `earshot kokoro-voices`. |
