@@ -204,12 +204,7 @@ def pick_answer(rows: list[dict]) -> tuple[str, str] | None:
     answer out of range. If the tail window is too small to hold that record,
     fall back to the whole window and lean on the spoken-once check instead.
     """
-    start = 0
-    for i, rec in enumerate(rows):
-        if rec.get("type") == "user":
-            start = i + 1
-
-    for rec in reversed(rows[start:]):
+    for rec in reversed(rows[turn_start(rows):]):
         if rec.get("type") != "assistant" or rec.get("isSidechain"):
             continue
         msg = rec.get("message") or {}
@@ -249,18 +244,41 @@ def marked(path: Path) -> str:
         return ""
 
 
+def is_prompt(rec: dict) -> bool:
+    """A real user prompt, not a tool result.
+
+    Every tool call is followed by a `type: "user"` record carrying a
+    tool_result block, so "the last user record" lands after the most recent
+    tool call -- past the aside that preceded it. Only a record whose content
+    is plain text is where the turn actually began.
+    """
+    if rec.get("type") != "user":
+        return False
+    content = (rec.get("message") or {}).get("content")
+    if isinstance(content, str):
+        return True
+    if isinstance(content, list):
+        return not any(
+            isinstance(b, dict) and b.get("type") == "tool_result" for b in content
+        )
+    return False
+
+
+def turn_start(rows: list[dict]) -> int:
+    start = 0
+    for i, rec in enumerate(rows):
+        if is_prompt(rec):
+            start = i + 1
+    return start
+
+
 def pick_narration(rows: list[dict]) -> tuple[str, str] | None:
     """The newest mid-turn aside: an assistant record whose stop_reason is
     `tool_use` but which still carries prose. That is the "Now the core
     script." that precedes a tool call -- the opposite of what pick_answer
     wants, and the only running commentary available while a turn is still
     going."""
-    start = 0
-    for i, rec in enumerate(rows):
-        if rec.get("type") == "user":
-            start = i + 1
-
-    for rec in reversed(rows[start:]):
+    for rec in reversed(rows[turn_start(rows):]):
         if rec.get("type") != "assistant" or rec.get("isSidechain"):
             continue
         msg = rec.get("message") or {}
@@ -583,15 +601,22 @@ def narrate_hook() -> int:
     already spoken, say nothing and get out of the way.
     """
     cfg = load()
+    if cfg.get("debug"):
+        log(f"narrate-hook invoked (enabled={cfg.get('enabled')}, "
+            f"narrate={cfg.get('narrate')})")
     if not cfg.get("enabled") or not cfg.get("narrate"):
         return 0
     data = hook_input()
     path = data.get("transcript_path")
     if not path:
+        if cfg.get("debug"):
+            log(f"narrate-hook had no transcript_path; keys={sorted(data)}")
         return 0
 
     found = pick_narration(tail_records(Path(path)))
     if not found:
+        if cfg.get("debug"):
+            log("narrate-hook found no mid-turn aside")
         return 0
     uuid, raw = found
 
