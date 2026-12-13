@@ -1,0 +1,367 @@
+#!/usr/bin/env python3
+"""earshot - speak Claude Code's answers out loud.
+
+One file, two jobs:
+
+  hooks   speak-hook / hush-hook  are wired to Stop and UserPromptSubmit.
+  cli     on / off / toggle / status / voices / set / test  are for humans.
+
+State lives in ~/.earshot (override with EARSHOT_HOME).
+"""
+
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HOME = Path(os.environ.get("EARSHOT_HOME") or Path.home() / ".earshot")
+CONFIG = HOME / "config.json"
+PIDFILE = HOME / "speaking.pid"
+LASTFILE = HOME / "last-spoken"
+LOGFILE = HOME / "earshot.log"
+
+DEFAULTS = {
+    "enabled": False,
+    "voice": None,          # None = system voice; see `earshot voices`
+    "rate": 190,            # words per minute
+    "max_chars": 700,       # stop speaking past this, at a sentence boundary
+    "shorten_paths": True,  # /Users/me/src/thing.py -> "thing.py"
+    "skip_code": True,      # drop fenced blocks instead of reading them
+}
+
+BOOLS = {"enabled", "shorten_paths", "skip_code"}
+INTS = {"rate", "max_chars"}
+
+
+# ---------------------------------------------------------------- config
+
+def load() -> dict:
+    cfg = dict(DEFAULTS)
+    try:
+        cfg.update(json.loads(CONFIG.read_text()))
+    except Exception:
+        pass
+    return cfg
+
+
+def save(cfg: dict) -> None:
+    HOME.mkdir(parents=True, exist_ok=True)
+    tmp = CONFIG.with_suffix(".tmp")
+    tmp.write_text(json.dumps(cfg, indent=2) + "\n")
+    tmp.replace(CONFIG)
+
+
+def log(msg: str) -> None:
+    try:
+        HOME.mkdir(parents=True, exist_ok=True)
+        if LOGFILE.exists() and LOGFILE.stat().st_size > 64_000:
+            LOGFILE.write_text("")
+        with LOGFILE.open("a") as fh:
+            fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}\n")
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------- text -> speakable
+
+FENCE = re.compile(r"```.*?(?:```|\Z)", re.S)
+INDENTED_BLOCK = re.compile(r"(?m)^(?: {4,}|\t)\S.*$")
+HTML_COMMENT = re.compile(r"<!--.*?-->", re.S)
+MD_LINK = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
+BARE_URL = re.compile(r"\b(?:https?://|www\.)\S+")
+TABLE_ROW = re.compile(r"(?m)^\s*\|.*$")
+RULE = re.compile(r"(?m)^\s*(?:[-*_]\s*){3,}$")
+HEADING = re.compile(r"(?m)^\s{0,3}#{1,6}\s*")
+BULLET = re.compile(r"(?m)^\s*(?:[-*+]|\d+[.)])\s+")
+QUOTE = re.compile(r"(?m)^\s*>\s?")
+EMPHASIS = re.compile(r"(\*\*|\*|~~|`)")
+UNDERSCORE = re.compile(r"(?<=\w)_(?=\w)")
+ABS_PATH = re.compile(r"(?:~|/[\w.\-]+)(?:/[\w.\-]+){2,}")
+ARROW = re.compile(r"\s*(?:->|=>|\u2192|\u21d2|\u27a1)\s*")
+EMOJI = re.compile(
+    "[\U0001F000-\U0001FAFF\U00002600-\U000027BF\U0001F1E6-\U0001F1FF←-⇿⬀-⯿️]"
+)
+WS = re.compile(r"[ \t]+")
+BLANKS = re.compile(r"\n{3,}")
+
+
+def clean(text: str, cfg: dict) -> str:
+    """Turn a markdown answer into something that is bearable to listen to."""
+    t = text
+    t = HTML_COMMENT.sub(" ", t)
+    if cfg.get("skip_code", True):
+        t = FENCE.sub(" ", t)
+        t = INDENTED_BLOCK.sub(" ", t)
+    else:
+        t = t.replace("```", " ")
+    t = MD_LINK.sub(r"\1", t)
+    t = BARE_URL.sub("link", t)
+    t = TABLE_ROW.sub(" ", t)
+    t = RULE.sub(" ", t)
+    t = HEADING.sub("", t)
+    t = QUOTE.sub("", t)
+    t = BULLET.sub("", t)
+    t = EMPHASIS.sub("", t)
+    t = UNDERSCORE.sub(" ", t)
+    t = ARROW.sub(", then ", t)
+    if cfg.get("shorten_paths", True):
+        t = ABS_PATH.sub(lambda m: m.group(0).rsplit("/", 1)[-1], t)
+    t = EMOJI.sub(" ", t)
+    t = WS.sub(" ", t)
+    t = BLANKS.sub("\n\n", t)
+    t = "\n".join(punctuate(line) for line in t.splitlines())
+    return t.strip()
+
+
+def punctuate(line: str) -> str:
+    """Headings and list items arrive bare; say needs a stop to breathe on."""
+    line = line.strip()
+    if line and line[-1] not in ".!?:;,\u2014":
+        return line + "."
+    return line
+
+
+def trim(text: str, limit: int) -> str:
+    """Cut to `limit`, preferring a sentence end, then a word end."""
+    if limit <= 0 or len(text) <= limit:
+        return text
+    head = text[:limit]
+    for end in (". ", "! ", "? ", ".\n", "\n\n"):
+        cut = head.rfind(end)
+        if cut > limit * 0.4:
+            return head[: cut + 1].strip()
+    cut = head.rfind(" ")
+    return (head[:cut] if cut > 0 else head).strip()
+
+
+# ------------------------------------------------------------ transcript
+
+def last_answer(path: str) -> tuple[str, str] | None:
+    """(uuid, text) of the newest main-agent assistant message that has prose."""
+    try:
+        lines = Path(path).read_text(errors="replace").splitlines()
+    except Exception as exc:
+        log(f"transcript unreadable: {exc}")
+        return None
+
+    for line in reversed(lines):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except Exception:
+            continue
+        if rec.get("type") != "assistant" or rec.get("isSidechain"):
+            continue
+        blocks = (rec.get("message") or {}).get("content") or []
+        if not isinstance(blocks, list):
+            continue
+        parts = [
+            b.get("text", "")
+            for b in blocks
+            if isinstance(b, dict) and b.get("type") == "text" and b.get("text", "").strip()
+        ]
+        if parts:
+            return rec.get("uuid") or "", "\n\n".join(parts)
+    return None
+
+
+# ----------------------------------------------------------------- speech
+
+def speak(text: str, cfg: dict) -> None:
+    cmd = ["say"]
+    if cfg.get("voice"):
+        cmd += ["-v", str(cfg["voice"])]
+    if cfg.get("rate"):
+        cmd += ["-r", str(cfg["rate"])]
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,  # outlive this hook process
+        )
+    except FileNotFoundError:
+        log("`say` not found - earshot needs macOS")
+        return
+    try:
+        proc.stdin.write(text.encode())
+        proc.stdin.close()
+    except Exception as exc:
+        log(f"could not feed say: {exc}")
+        return
+    HOME.mkdir(parents=True, exist_ok=True)
+    PIDFILE.write_text(str(proc.pid))
+
+
+def hush() -> bool:
+    """Stop our own `say`, and only ours."""
+    try:
+        pid = int(PIDFILE.read_text().strip())
+    except Exception:
+        return False
+    try:
+        comm = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "comm="],
+            capture_output=True, text=True, timeout=5,
+        ).stdout.strip()
+    except Exception:
+        comm = ""
+    if comm.rsplit("/", 1)[-1] != "say":
+        PIDFILE.unlink(missing_ok=True)
+        return False
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except Exception:
+        pass
+    PIDFILE.unlink(missing_ok=True)
+    return True
+
+
+# ------------------------------------------------------------------ hooks
+
+def hook_input() -> dict:
+    try:
+        raw = sys.stdin.read()
+    except Exception:
+        return {}
+    try:
+        return json.loads(raw) if raw.strip() else {}
+    except Exception:
+        return {}
+
+
+def speak_hook() -> int:
+    cfg = load()
+    if not cfg.get("enabled"):
+        return 0
+    data = hook_input()
+    path = data.get("transcript_path")
+    if not path:
+        log("Stop hook had no transcript_path")
+        return 0
+
+    found = last_answer(path)
+    if not found:
+        return 0
+    uuid, raw = found
+
+    # A turn can end more than once (resume, re-entry). Say it once.
+    if uuid:
+        try:
+            if LASTFILE.read_text().strip() == uuid:
+                return 0
+        except Exception:
+            pass
+
+    text = trim(clean(raw, cfg), int(cfg.get("max_chars") or 0))
+    if not text:
+        return 0
+
+    hush()  # never stack two voices
+    speak(text, cfg)
+    if uuid:
+        HOME.mkdir(parents=True, exist_ok=True)
+        LASTFILE.write_text(uuid)
+    log(f"spoke {len(text)} chars")
+    return 0
+
+
+def hush_hook() -> int:
+    if load().get("enabled"):
+        hush()
+    return 0
+
+
+# -------------------------------------------------------------------- cli
+
+def show(cfg: dict) -> None:
+    state = "on" if cfg.get("enabled") else "off"
+    print(f"earshot is {state}")
+    print(f"  voice        {cfg.get('voice') or '(system default)'}")
+    print(f"  rate         {cfg.get('rate')} wpm")
+    print(f"  max_chars    {cfg.get('max_chars')}")
+    print(f"  skip_code    {cfg.get('skip_code')}")
+    print(f"  shorten_paths {cfg.get('shorten_paths')}")
+    print(f"  config       {CONFIG}")
+
+
+def main(argv: list[str]) -> int:
+    cmd = argv[0] if argv else "status"
+    rest = argv[1:]
+
+    if cmd == "speak-hook":
+        return speak_hook()
+    if cmd == "hush-hook":
+        return hush_hook()
+
+    cfg = load()
+
+    if cmd in ("on", "off", "toggle"):
+        cfg["enabled"] = (cmd == "on") if cmd != "toggle" else not cfg.get("enabled")
+        save(cfg)
+        print(f"earshot is {'on' if cfg['enabled'] else 'off'}")
+        if not cfg["enabled"]:
+            hush()
+        return 0
+
+    if cmd == "status":
+        show(cfg)
+        return 0
+
+    if cmd == "hush":
+        print("stopped" if hush() else "nothing was speaking")
+        return 0
+
+    if cmd == "voices":
+        out = subprocess.run(["say", "-v", "?"], capture_output=True, text=True).stdout
+        want = rest[0].lower() if rest else "en_"
+        for line in out.splitlines():
+            if want in line.lower():
+                print(re.sub(r"\s{2,}", "  ", line.split("#")[0].strip()))
+        return 0
+
+    if cmd == "set":
+        if len(rest) != 2:
+            print("usage: earshot set <key> <value>", file=sys.stderr)
+            return 2
+        key, value = rest
+        if key not in DEFAULTS:
+            print(f"unknown key {key!r}; try: {', '.join(sorted(DEFAULTS))}", file=sys.stderr)
+            return 2
+        if key in BOOLS:
+            cfg[key] = value.lower() in ("1", "true", "yes", "on")
+        elif key in INTS:
+            try:
+                cfg[key] = int(value)
+            except ValueError:
+                print(f"{key} wants a number", file=sys.stderr)
+                return 2
+        else:
+            cfg[key] = None if value.lower() in ("", "none", "default") else value
+        save(cfg)
+        print(f"{key} = {cfg[key]}")
+        return 0
+
+    if cmd == "test":
+        text = " ".join(rest) or "earshot is working. This is how Claude will sound."
+        speak(trim(clean(text, cfg), int(cfg.get("max_chars") or 0)), cfg)
+        print("speaking...")
+        return 0
+
+    print(__doc__.strip())
+    return 0 if cmd in ("help", "-h", "--help") else 2
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Exception as exc:  # a hook must never break the session
+        log(f"crash: {exc!r}")
+        sys.exit(0)

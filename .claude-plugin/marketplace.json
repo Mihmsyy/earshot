@@ -1,0 +1,14 @@
+{
+  "name": "earshot",
+  "description": "Hear Claude Code. A Stop hook, the macOS speech synthesiser, and an off switch.",
+  "owner": {
+    "name": "Mih Msy"
+  },
+  "plugins": [
+    {
+      "name": "earshot",
+      "source": "./plugins/earshot",
+      "description": "Speak Claude's answers out loud, and stop speaking the moment you type."
+    }
+  ]
+}

@@ -1,0 +1,38 @@
+{
+  "description": "Speaks Claude's answer aloud through the macOS `say` command when a turn ends, reading the last prose message from the session transcript with code blocks, tables and links stripped out. Silent unless earshot is switched on (`/earshot` or `earshot on`), and it speaks each message once. Stops the speech when a new prompt is submitted and when the session ends, so it never talks over you. No hook reads, approves or changes a tool call, and none can block a turn: every one exits successfully even when it fails.",
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/earshot.py\" speak-hook || true",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/earshot.py\" hush-hook || true",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/earshot.py\" hush-hook || true",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
