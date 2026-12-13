@@ -6,7 +6,9 @@ start typing again, it stops mid-sentence.
 This repository is both the plugin and its marketplace: `.claude-plugin/marketplace.json`
 at the root lists the one plugin under `plugins/earshot`.
 
-**macOS only.** It drives the built-in `say` command and needs nothing installed.
+**macOS only.** Out of the box it drives the built-in `say` command and needs
+nothing installed. For a voice worth listening to, switch the engine to
+[Kokoro](#a-voice-worth-listening-to): local, neural, offline, free.
 
 ## The other half is already built in
 
@@ -82,11 +84,15 @@ and every one exits 0 even when it fails. Failures land in `~/.earshot/earshot.l
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `enabled` | `false` | Master switch. |
+| `engine` | `say` | `say` or `kokoro`. |
 | `voice` | system voice | A name from `earshot voices`. |
 | `rate` | `190` | Words per minute. |
 | `max_chars` | `700` | Stop after this much, at a sentence boundary. |
 | `skip_code` | `true` | Drop code blocks rather than read them. |
 | `shorten_paths` | `true` | `/Users/me/src/thing.py` → "thing.py". |
+| `kokoro_voice` | `af_heart` | One of 54; `earshot kokoro-voices`. |
+| `kokoro_speed` | `1.0` | Multiplier, not wpm. |
+| `wait_secs` | `4.0` | How long to wait for the answer to reach the transcript. |
 
 ```
 earshot set voice Samantha
@@ -94,7 +100,31 @@ earshot set rate 215
 earshot set max_chars 400
 ```
 
-## Make it sound less like 2005
+## A voice worth listening to
+
+`say` is 2005. [Kokoro](https://github.com/thewh1teagle/kokoro-onnx) is an
+82M-parameter neural model that runs locally on ONNX — no account, no API key,
+no network, nothing metered.
+
+```
+earshot install-kokoro      # venv + 340 MB model, one time
+earshot set engine kokoro
+earshot test
+```
+
+54 voices (`earshot kokoro-voices`); `af_heart` is the default and a good one.
+`earshot set kokoro_voice am_puck`, `earshot set kokoro_speed 1.15`.
+
+It costs about 1.6 seconds before audio starts — 0.6s to load the model, 1s to
+synthesise a few sentences — against roughly zero for `say`. Worth it.
+
+The installer builds its own venv under `~/.earshot/kokoro-venv` because
+onnxruntime has no wheel for every Python version, and the one running the hook
+is not something earshot gets to choose. It tries 3.14 down to 3.11 and keeps
+the first that can install onnxruntime. If Kokoro is selected but any piece is
+missing, earshot logs that and falls back to `say` rather than going silent.
+
+## Still want the Apple voices?
 
 The voices macOS ships with are the old compact ones. The good ones are a
 download, and they are large — that size is where the naturalness lives.

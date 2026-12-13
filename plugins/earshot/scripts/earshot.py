@@ -12,6 +12,7 @@ State lives in ~/.earshot (override with EARSHOT_HOME).
 import difflib
 import json
 import os
+import shutil
 import re
 import signal
 import subprocess
@@ -32,13 +33,17 @@ DEFAULTS = {
     "max_chars": 700,       # stop speaking past this, at a sentence boundary
     "shorten_paths": True,  # /Users/me/src/thing.py -> "thing.py"
     "skip_code": True,      # drop fenced blocks instead of reading them
+    "engine": "say",        # "say" (macOS built-in) or "kokoro" (local neural)
+    "kokoro_voice": "af_heart",
+    "kokoro_speed": 1.0,
     "wait_secs": 4.0,       # how long to wait for the final message to land
     "debug": False,         # log the raw hook payload
 }
 
 BOOLS = {"enabled", "shorten_paths", "skip_code", "debug"}
 INTS = {"rate", "max_chars"}
-FLOATS = {"wait_secs"}
+FLOATS = {"wait_secs", "kokoro_speed"}
+ENGINES = ("say", "kokoro")
 
 
 # ---------------------------------------------------------------- config
@@ -230,22 +235,61 @@ def final_answer(path: str, wait_secs: float, spoken: str) -> tuple[str, str] | 
 
 # ----------------------------------------------------------------- speech
 
-def speak(text: str, cfg: dict) -> None:
+KOKORO_FILES = ("kokoro-v1.0.onnx", "voices-v1.0.bin")
+
+
+def kokoro_paths() -> tuple[Path, Path, list[Path]]:
+    """(venv python, helper script, missing pieces)."""
+    python = HOME / "kokoro-venv" / "bin" / "python"
+    helper = Path(__file__).resolve().parent / "kokoro_say.py"
+    missing = [p for p in (python, helper) if not p.exists()]
+    missing += [HOME / f for f in KOKORO_FILES if not (HOME / f).exists()]
+    return python, helper, missing
+
+
+def say_command(cfg: dict) -> tuple[list[str], dict]:
     cmd = ["say"]
     if cfg.get("voice"):
         cmd += ["-v", str(cfg["voice"])]
     if cfg.get("rate"):
         cmd += ["-r", str(cfg["rate"])]
+    return cmd, {}
+
+
+def engine_command(cfg: dict) -> tuple[list[str], dict]:
+    """The process to pipe text into, falling back to `say` if Kokoro is
+    configured but not actually installed. Speaking in the wrong voice beats
+    silence, and the log says which happened."""
+    if (cfg.get("engine") or "say") != "kokoro":
+        return say_command(cfg)
+
+    python, helper, missing = kokoro_paths()
+    if missing:
+        log("kokoro not ready (" + ", ".join(p.name for p in missing) + "); using say")
+        return say_command(cfg)
+
+    env = {
+        "EARSHOT_HOME": str(HOME),
+        "EARSHOT_KOKORO_VOICE": str(cfg.get("kokoro_voice") or "af_heart"),
+        "EARSHOT_KOKORO_SPEED": str(cfg.get("kokoro_speed") or 1.0),
+    }
+    return [str(python), str(helper)], env
+
+
+def speak(text: str, cfg: dict) -> None:
+    cmd, extra_env = engine_command(cfg)
+    env = {**os.environ, **extra_env} if extra_env else None
     try:
         proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            start_new_session=True,  # outlive this hook process
+            start_new_session=True,  # outlive this hook, and be our own group
+            env=env,
         )
     except FileNotFoundError:
-        log("`say` not found - earshot needs macOS")
+        log(f"cannot run {cmd[0]!r}")
         return
     try:
         proc.stdin.write(text.encode())
@@ -258,23 +302,31 @@ def speak(text: str, cfg: dict) -> None:
 
 
 def hush() -> bool:
-    """Stop our own `say`, and only ours."""
+    """Stop whatever we started, and nothing else.
+
+    Kokoro synthesises in one process and plays in a child `afplay`, so
+    signalling the pid alone leaves the audio running. Everything we spawn is
+    its own session leader, so its pgid equals its pid -- which both lets us
+    kill the children and proves the pid is still ours and not some unrelated
+    process that has since inherited the number.
+    """
     try:
         pid = int(PIDFILE.read_text().strip())
     except Exception:
         return False
     try:
-        comm = subprocess.run(
-            ["ps", "-p", str(pid), "-o", "comm="],
+        out = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "pgid="],
             capture_output=True, text=True, timeout=5,
         ).stdout.strip()
+        pgid = int(out) if out else -1
     except Exception:
-        comm = ""
-    if comm.rsplit("/", 1)[-1] != "say":
+        pgid = -1
+    if pgid != pid:
         PIDFILE.unlink(missing_ok=True)
         return False
     try:
-        os.kill(pid, signal.SIGTERM)
+        os.killpg(pgid, signal.SIGTERM)
     except Exception:
         pass
     PIDFILE.unlink(missing_ok=True)
@@ -327,6 +379,81 @@ def resolve_voice(wanted: str) -> tuple[str | None, list[str]]:
     if not close:
         close = difflib.get_close_matches(stripped, names, n=5, cutoff=0.6)
     return None, close
+
+
+# ------------------------------------------------------------ kokoro setup
+
+MODEL_BASE = ("https://github.com/thewh1teagle/kokoro-onnx/releases/download/"
+              "model-files-v1.0")
+PYTHON_CANDIDATES = ("python3.14", "python3.13", "python3.12", "python3.11", "python3")
+
+
+def kokoro_voices() -> list[str]:
+    python, _, missing = kokoro_paths()
+    if missing:
+        return []
+    code = ("from kokoro_onnx import Kokoro;"
+            f"print(' '.join(sorted(Kokoro(r'{HOME}/kokoro-v1.0.onnx',"
+            f"r'{HOME}/voices-v1.0.bin').get_voices())))")
+    try:
+        out = subprocess.run([str(python), "-c", code], capture_output=True,
+                             text=True, timeout=120)
+        return out.stdout.split()
+    except Exception as exc:
+        log(f"could not list kokoro voices: {exc}")
+        return []
+
+
+def install_kokoro() -> int:
+    """Build the venv and fetch the model. onnxruntime has no wheel for every
+    Python, so try the versions that tend to, newest first."""
+    HOME.mkdir(parents=True, exist_ok=True)
+    venv = HOME / "kokoro-venv"
+    python = venv / "bin" / "python"
+
+    if not python.exists():
+        for name in PYTHON_CANDIDATES:
+            exe = shutil.which(name)
+            if not exe:
+                continue
+            print(f"trying {name}...")
+            subprocess.run([exe, "-m", "venv", str(venv)], check=False)
+            if not python.exists():
+                continue
+            got = subprocess.run(
+                [str(python), "-m", "pip", "install", "-q", "kokoro-onnx", "soundfile"],
+                check=False,
+            )
+            if got.returncode == 0:
+                break
+            print(f"  {name} cannot install onnxruntime; trying the next")
+            shutil.rmtree(venv, ignore_errors=True)
+        else:
+            print("no usable Python found. Install one, e.g. `brew install python@3.12`",
+                  file=sys.stderr)
+            return 1
+
+    for name in KOKORO_FILES:
+        target = HOME / name
+        if target.exists() and target.stat().st_size > 1_000_000:
+            print(f"{name} already here")
+            continue
+        print(f"downloading {name} (this is the big one)...")
+        rc = subprocess.run(
+            ["curl", "-fL", "--progress-bar", "-C", "-", "-o", str(target),
+             f"{MODEL_BASE}/{name}"],
+            check=False,
+        ).returncode
+        if rc != 0:
+            print(f"download of {name} failed", file=sys.stderr)
+            return 1
+
+    missing = kokoro_paths()[2]
+    if missing:
+        print("still missing: " + ", ".join(p.name for p in missing), file=sys.stderr)
+        return 1
+    print("kokoro ready. Switch to it with: earshot set engine kokoro")
+    return 0
 
 
 # ------------------------------------------------------------------ hooks
@@ -387,9 +514,15 @@ def hush_hook() -> int:
 
 def show(cfg: dict) -> None:
     state = "on" if cfg.get("enabled") else "off"
+    engine = cfg.get("engine") or "say"
     print(f"earshot is {state}")
-    print(f"  voice        {cfg.get('voice') or '(system default)'}")
-    print(f"  rate         {cfg.get('rate')} wpm")
+    print(f"  engine       {engine}" + ("  (not installed)" if engine == "kokoro"
+                                        and kokoro_paths()[2] else ""))
+    if engine == "kokoro":
+        print(f"  voice        {cfg.get('kokoro_voice')} @ {cfg.get('kokoro_speed')}x")
+    else:
+        print(f"  voice        {cfg.get('voice') or '(system default)'}")
+        print(f"  rate         {cfg.get('rate')} wpm")
     print(f"  max_chars    {cfg.get('max_chars')}")
     print(f"  skip_code    {cfg.get('skip_code')}")
     print(f"  shorten_paths {cfg.get('shorten_paths')}")
@@ -423,6 +556,19 @@ def main(argv: list[str]) -> int:
         print("stopped" if hush() else "nothing was speaking")
         return 0
 
+    if cmd == "install-kokoro":
+        return install_kokoro()
+
+    if cmd == "kokoro-voices":
+        names = kokoro_voices()
+        if not names:
+            print("kokoro is not installed; run: earshot install-kokoro",
+                  file=sys.stderr)
+            return 2
+        for name in names:
+            print(("*" if name == cfg.get("kokoro_voice") else " ") + " " + name)
+        return 0
+
     if cmd == "voices":
         want = (rest[0] if rest else "en").lower()
         rows = [(n, loc) for n, loc in installed_voices() if want in loc.lower()]
@@ -452,6 +598,26 @@ def main(argv: list[str]) -> int:
             except ValueError:
                 print(f"{key} wants a number", file=sys.stderr)
                 return 2
+        elif key == "engine":
+            value = value.lower()
+            if value not in ENGINES:
+                print(f"engine must be one of: {', '.join(ENGINES)}", file=sys.stderr)
+                return 2
+            if value == "kokoro":
+                missing = kokoro_paths()[2]
+                if missing:
+                    print("kokoro is not installed; run: earshot install-kokoro",
+                          file=sys.stderr)
+                    return 2
+            cfg[key] = value
+        elif key == "kokoro_voice":
+            names = kokoro_voices()
+            if names and value not in names:
+                print(f"no kokoro voice called {value!r}", file=sys.stderr)
+                close = difflib.get_close_matches(value, names, n=5, cutoff=0.5)
+                print("try: " + ", ".join(close or names[:8]), file=sys.stderr)
+                return 2
+            cfg[key] = value
         elif key == "voice":
             if value.lower() in ("", "none", "default", "system"):
                 cfg[key] = None
