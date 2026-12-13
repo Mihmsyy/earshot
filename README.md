@@ -142,6 +142,17 @@ EARSHOT_HOME="/Users/YOU/.earshot" \
 Bind that to `^⌥⌘R` and the pair reads as: `H` to shut up, `R` to hear it
 properly.
 
+**Shortcuts runs these as root**, not as you. That is why both paths are
+spelled out above, and it has one consequence worth knowing: audio started by
+a hotkey is root-owned, so `earshot hush` typed in your terminal cannot signal
+it. Use the hush *hotkey* to stop something a hotkey started -- root to root.
+earshot now says so instead of claiming it stopped.
+
+The same applies to earshot's own `UserPromptSubmit` hook, which runs as you:
+it cannot interrupt a root-owned replay, so that audio plays over the next
+answer. If this bothers you, drive the hotkeys with [`skhd`](https://github.com/koekeishiya/skhd)
+instead -- it runs as a user LaunchAgent, so everything stays yours.
+
 ## Settings
 
 `~/.earshot/config.json`, written by `earshot set`:

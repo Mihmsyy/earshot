@@ -447,84 +447,61 @@ def speak(text: str, cfg: dict) -> None:
     PIDFILE.write_text(str(proc.pid))
 
 
-def hush() -> bool:
-    """Stop whatever we started, and nothing else.
+def alive(pgid: int) -> bool:
+    try:
+        out = subprocess.run(["ps", "-g", str(pgid), "-o", "pid="],
+                             capture_output=True, text=True, timeout=5).stdout
+        return bool(out.strip())
+    except Exception:
+        return False
 
-    Kokoro synthesises in one process and plays in a child `afplay`, so
-    signalling the pid alone leaves the audio running. Everything we spawn is
-    its own session leader, so its pgid equals its pid -- which both lets us
-    kill the children and proves the pid is still ours and not some unrelated
-    process that has since inherited the number.
+
+def hush() -> bool:
+    """Stop whatever we started, and say so only if it actually stopped.
+
+    Everything earshot spawns is its own session leader, so pgid == pid both
+    reaches the children (kokoro plays through afplay) and proves the pid has
+    not been recycled by something unrelated.
+
+    The kill can genuinely fail: a hotkey run through Shortcuts executes as
+    root, so audio it started is root-owned and a later hush running as you
+    cannot signal it. That used to be swallowed and reported as success, which
+    is worse than the failure -- the pid file was dropped too, so nothing could
+    try again.
     """
     try:
         pid = int(PIDFILE.read_text().strip())
     except Exception:
         return False
     try:
-        out = subprocess.run(
-            ["ps", "-p", str(pid), "-o", "pgid="],
-            capture_output=True, text=True, timeout=5,
-        ).stdout.strip()
+        out = subprocess.run(["ps", "-p", str(pid), "-o", "pgid="],
+                             capture_output=True, text=True, timeout=5).stdout.strip()
         pgid = int(out) if out else -1
     except Exception:
         pgid = -1
     if pgid != pid:
         PIDFILE.unlink(missing_ok=True)
         return False
+
     try:
         os.killpg(pgid, signal.SIGTERM)
-    except Exception:
-        pass
-    PIDFILE.unlink(missing_ok=True)
-    return True
-
-
-# ----------------------------------------------------------------- voices
-
-LOCALE = re.compile(r"\s+[a-z]{2}(?:[_-][A-Za-z]{2,})?$")
-
-
-def installed_voices() -> list[tuple[str, str]]:
-    """(name, locale) for every voice `say` can actually use."""
-    try:
-        out = subprocess.run(
-            ["say", "-v", "?"], capture_output=True, text=True, timeout=15
-        ).stdout
+    except ProcessLookupError:
+        PIDFILE.unlink(missing_ok=True)
+        return False
+    except PermissionError:
+        log(f"cannot signal pid {pid}: owned by another user")
+        return False  # keep the pid file; someone with the rights may retry
     except Exception as exc:
-        log(f"could not list voices: {exc}")
-        return []
-    voices = []
-    for line in out.splitlines():
-        line = line.split("#", 1)[0].rstrip()
-        if not line.strip():
-            continue
-        match = LOCALE.search(line)
-        if not match:
-            continue
-        voices.append((line[: match.start()].strip(), match.group(0).strip()))
-    return voices
+        log(f"could not signal pid {pid}: {exc}")
+        return False
 
-
-def resolve_voice(wanted: str) -> tuple[str | None, list[str]]:
-    """Canonical name for `wanted`, or None plus some suggestions.
-
-    Tolerates a whole line pasted out of `earshot voices`, locale and all,
-    because that is the obvious thing to do and it used to fail silently.
-    """
-    wanted = " ".join(wanted.split())
-    stripped = LOCALE.sub("", wanted).strip()
-    names = [n for n, _ in installed_voices()]
-    if not names:
-        return wanted, []  # cannot check; take it on trust
-    for candidate in (wanted, stripped):
-        for name in names:
-            if name.lower() == candidate.lower():
-                return name, []
-    needle = stripped.split("(")[0].strip().lower()
-    close = [n for n in names if needle and (needle in n.lower() or n.lower() in needle)]
-    if not close:
-        close = difflib.get_close_matches(stripped, names, n=5, cutoff=0.6)
-    return None, close
+    for _ in range(10):
+        if not alive(pgid):
+            PIDFILE.unlink(missing_ok=True)
+            return True
+        time.sleep(0.05)
+    log(f"pid {pid} survived SIGTERM")
+    return False
 
 
 # ------------------------------------------------------------ kokoro setup
@@ -797,7 +774,15 @@ def main(argv: list[str]) -> int:
         return 0
 
     if cmd == "hush":
-        print("stopped" if hush() else "nothing was speaking")
+        if hush():
+            print("stopped")
+            return 0
+        if PIDFILE.exists():
+            print("could not stop it - something is still playing that this "
+                  "user may not signal (a hotkey run through Shortcuts runs as "
+                  "root); try the hush hotkey instead", file=sys.stderr)
+            return 1
+        print("nothing was speaking")
         return 0
 
     if cmd == "install-kokoro":
