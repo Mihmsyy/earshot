@@ -11,6 +11,8 @@ One file, two jobs:
 State lives in ~/.earshot (override with EARSHOT_HOME).
 """
 
+from __future__ import annotations
+
 import difflib
 import hashlib
 import json
@@ -607,10 +609,10 @@ def narrate_hook() -> int:
     if not cfg.get("enabled") or not cfg.get("narrate"):
         return 0
     data = hook_input()
+    if cfg.get("debug"):
+        log(f"narrate-hook payload keys={sorted(data)}")
     path = data.get("transcript_path")
     if not path:
-        if cfg.get("debug"):
-            log(f"narrate-hook had no transcript_path; keys={sorted(data)}")
         return 0
 
     found = pick_narration(tail_records(Path(path)))

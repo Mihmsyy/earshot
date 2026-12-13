@@ -104,8 +104,19 @@ built-in actions, and there is no action that runs a command. macOS can, and
 the result is better anyway -- it works whatever has focus:
 
 1. **Shortcuts.app** -> new shortcut -> add a **Run Shell Script** action
-2. Script: `$HOME/.local/bin/earshot hush` (or wherever `which earshot` points)
+2. Script -- absolute paths, no `$HOME`, and `EARSHOT_HOME` spelled out:
+
+```sh
+EARSHOT_HOME="/Users/YOU/.earshot" \
+  /usr/bin/python3 "/Users/YOU/.claude/plugins/cache/earshot/earshot/0.1.0/scripts/earshot.py" hush
+```
+
 3. **Shortcut Details** -> **Add Keyboard Shortcut** -> pick one, e.g. `^⌥⌘H`
+
+Shortcuts runs the script through a background runner that is not you: `$HOME`
+comes out as `/var/root`, so `$HOME/.local/bin/earshot` is not found and, worse,
+earshot would look for its config and its pid file in `/var/root/.earshot` and
+quietly report that nothing was playing. Hence both paths in full.
 
 One global key, instant silence, no dependencies.
 

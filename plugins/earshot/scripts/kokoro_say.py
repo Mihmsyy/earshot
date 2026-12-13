@@ -6,6 +6,8 @@ no wheel for every Python, so this runs inside ~/.earshot/kokoro-venv while
 earshot itself runs on whatever python3 the hook found.
 """
 
+from __future__ import annotations
+
 import os
 import subprocess
 import sys
