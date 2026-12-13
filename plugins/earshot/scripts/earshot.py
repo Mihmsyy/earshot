@@ -31,10 +31,13 @@ DEFAULTS = {
     "max_chars": 700,       # stop speaking past this, at a sentence boundary
     "shorten_paths": True,  # /Users/me/src/thing.py -> "thing.py"
     "skip_code": True,      # drop fenced blocks instead of reading them
+    "wait_secs": 4.0,       # how long to wait for the final message to land
+    "debug": False,         # log the raw hook payload
 }
 
-BOOLS = {"enabled", "shorten_paths", "skip_code"}
+BOOLS = {"enabled", "shorten_paths", "skip_code", "debug"}
 INTS = {"rate", "max_chars"}
+FLOATS = {"wait_secs"}
 
 
 # ---------------------------------------------------------------- config
@@ -140,25 +143,57 @@ def trim(text: str, limit: int) -> str:
 
 # ------------------------------------------------------------ transcript
 
-def last_answer(path: str) -> tuple[str, str] | None:
-    """(uuid, text) of the newest main-agent assistant message that has prose."""
+TAIL_BYTES = 1_000_000
+
+
+def tail_records(path: Path) -> list[dict]:
+    """Parse the end of the transcript. A long session's head cannot hold the
+    answer we want, and re-reading megabytes every 100ms would be rude."""
     try:
-        lines = Path(path).read_text(errors="replace").splitlines()
+        with path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            fh.seek(max(0, size - TAIL_BYTES))
+            blob = fh.read()
     except Exception as exc:
         log(f"transcript unreadable: {exc}")
-        return None
-
-    for line in reversed(lines):
+        return []
+    lines = blob.decode("utf-8", "replace").splitlines()
+    if size > TAIL_BYTES and lines:
+        lines = lines[1:]  # first line is probably cut in half
+    out = []
+    for line in lines:
         line = line.strip()
         if not line:
             continue
         try:
-            rec = json.loads(line)
+            out.append(json.loads(line))
         except Exception:
             continue
+    return out
+
+
+def pick_answer(rows: list[dict]) -> tuple[str, str] | None:
+    """The message that ended this turn: an `end_turn` assistant record with
+    prose, after the last user record. `tool_use` records carry the mid-turn
+    preambles ("Let me check that"), which are not what you want read aloud.
+
+    Searching only after the last user record is what keeps a previous turn's
+    answer out of range. If the tail window is too small to hold that record,
+    fall back to the whole window and lean on the spoken-once check instead.
+    """
+    start = 0
+    for i, rec in enumerate(rows):
+        if rec.get("type") == "user":
+            start = i + 1
+
+    for rec in reversed(rows[start:]):
         if rec.get("type") != "assistant" or rec.get("isSidechain"):
             continue
-        blocks = (rec.get("message") or {}).get("content") or []
+        msg = rec.get("message") or {}
+        if msg.get("stop_reason") != "end_turn":
+            continue
+        blocks = msg.get("content") or []
         if not isinstance(blocks, list):
             continue
         parts = [
@@ -169,6 +204,27 @@ def last_answer(path: str) -> tuple[str, str] | None:
         if parts:
             return rec.get("uuid") or "", "\n\n".join(parts)
     return None
+
+
+def final_answer(path: str, wait_secs: float, spoken: str) -> tuple[str, str] | None:
+    """Wait for this turn's answer to reach the transcript.
+
+    The Stop hook can run before the writer has flushed the message that
+    ended the turn, so a single read gets whatever was there a moment ago —
+    which is the *previous* answer. Poll instead, and if nothing new arrives
+    stay quiet rather than repeat something already said.
+    """
+    target = Path(path)
+    deadline = time.monotonic() + max(0.0, wait_secs)
+    while True:
+        found = pick_answer(tail_records(target))
+        if found and found[0] != spoken:
+            return found
+        if time.monotonic() >= deadline:
+            if found:
+                log("no new answer in the transcript; staying quiet")
+            return None
+        time.sleep(0.1)
 
 
 # ----------------------------------------------------------------- speech
@@ -242,23 +298,22 @@ def speak_hook() -> int:
     if not cfg.get("enabled"):
         return 0
     data = hook_input()
+    if cfg.get("debug"):
+        log(f"Stop payload: {json.dumps(data)[:2000]}")
     path = data.get("transcript_path")
     if not path:
         log("Stop hook had no transcript_path")
         return 0
 
-    found = last_answer(path)
+    try:
+        spoken = LASTFILE.read_text().strip()
+    except Exception:
+        spoken = ""
+
+    found = final_answer(path, float(cfg.get("wait_secs") or 0), spoken)
     if not found:
         return 0
     uuid, raw = found
-
-    # A turn can end more than once (resume, re-entry). Say it once.
-    if uuid:
-        try:
-            if LASTFILE.read_text().strip() == uuid:
-                return 0
-        except Exception:
-            pass
 
     text = trim(clean(raw, cfg), int(cfg.get("max_chars") or 0))
     if not text:
@@ -337,9 +392,9 @@ def main(argv: list[str]) -> int:
             return 2
         if key in BOOLS:
             cfg[key] = value.lower() in ("1", "true", "yes", "on")
-        elif key in INTS:
+        elif key in INTS or key in FLOATS:
             try:
-                cfg[key] = int(value)
+                cfg[key] = int(value) if key in INTS else float(value)
             except ValueError:
                 print(f"{key} wants a number", file=sys.stderr)
                 return 2
