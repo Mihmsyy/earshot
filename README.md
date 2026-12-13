@@ -58,6 +58,10 @@ earshot summary   # the lead sentence of each paragraph, under max_chars
 earshot full      # speak the whole thing
 ```
 
+Heard the short version and want the rest? `earshot again` re-speaks the last
+answer in full, whatever mode you are in. It is the natural companion to a
+hotkey (see below).
+
 `summary` is extractive -- no model, no latency, no cost. It takes each
 paragraph's first sentence, in order, and fills with second sentences while
 they fit, leaning on the fact that a paragraph usually states its point before
@@ -126,6 +130,17 @@ earshot would look for its config and its pid file in `/var/root/.earshot` and
 quietly report that nothing was playing. Hence both paths in full.
 
 One global key, instant silence, no dependencies.
+
+A second shortcut earns its own key -- `again`, to hear the last answer in
+full after a summary:
+
+```sh
+EARSHOT_HOME="/Users/YOU/.earshot" \
+  /usr/bin/python3 "/Users/YOU/Code/earshot/plugins/earshot/scripts/earshot.py" again
+```
+
+Bind that to `^⌥⌘R` and the pair reads as: `H` to shut up, `R` to hear it
+properly.
 
 ## Settings
 
@@ -226,6 +241,9 @@ Past that you would be replacing `say` with a local neural engine.
   transcript has not been written by the time the first tool call ends, and by
   the second one a newer aside has replaced it. Later asides are spoken, and
   they are current rather than lagging.
+- The last answer is kept as plain text in `~/.earshot/last-answer.txt` so
+  `again` has something to replay. Delete it whenever; it is rewritten on the
+  next answer.
 - `debug` logs the whole hook payload, which includes the full text of the
   answer, to `~/.earshot/earshot.log`. Fine for a session; off by default.
 

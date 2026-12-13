@@ -4,7 +4,8 @@
 One file, two jobs:
 
   hooks   speak-hook / hush-hook  are wired to Stop and UserPromptSubmit.
-  cli     on / off / toggle / narrate / full / brief / summary / status /
+  cli     on / off / toggle / again / narrate / full / brief / summary /
+          status /
           voices /
           set / test
           are for humans.
@@ -32,6 +33,7 @@ PIDFILE = HOME / "speaking.pid"
 LASTFILE = HOME / "last-spoken"
 NARRATED = HOME / "last-narrated"
 LASTTEXT = HOME / "last-text"
+LASTANSWER = HOME / "last-answer.txt"
 LOGFILE = HOME / "earshot.log"
 
 DEFAULTS = {
@@ -641,9 +643,13 @@ def speak_hook() -> int:
     if uuid and marked(LASTFILE) == uuid:
         return 0
 
-    text = for_speech(clean(raw, cfg), cfg)
+    cleaned = clean(raw, cfg)
+    text = for_speech(cleaned, cfg)
     if not text:
         return 0
+    # Keep the answer as it was before summary or trim reduced it: `again`
+    # exists for the moment you hear the short version and want the rest.
+    mark(LASTANSWER, cleaned)
 
     hush()  # never stack two voices
     speak(text, cfg)
@@ -774,6 +780,20 @@ def main(argv: list[str]) -> int:
 
     if cmd == "status":
         show(cfg)
+        return 0
+
+    if cmd in ("again", "replay"):
+        full = ""
+        try:
+            full = LASTANSWER.read_text().strip()
+        except Exception:
+            pass
+        if not full:
+            print("nothing to replay yet", file=sys.stderr)
+            return 2
+        hush()
+        speak(full, cfg)
+        print(f"replaying {len(full)} chars in full")
         return 0
 
     if cmd == "hush":
