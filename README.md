@@ -75,9 +75,14 @@ earshot toggle
 | `Stop` | Reads the last prose message from the session transcript, strips it down to speech, spawns `say` detached, and exits. |
 | `UserPromptSubmit` | Kills that `say` so it never talks over your next prompt. |
 | `SessionEnd` | Same, on the way out. |
+| `PostToolUse` | With `narrate` on, speaks the aside before a tool call. Off by default. |
 
 It speaks the **final message of a turn**, not a running narration — you hear
-the conclusion, not every tool call. Subagent output is skipped, and each
+the conclusion, not every tool call. A turn includes all of Claude's tool
+calls, so a long one is silent for minutes and then speaks. If you would
+rather hear progress, `earshot narrate on` also speaks the short aside before
+each tool call ("Now the core script."); `earshot narrate off` returns to the
+answer only. Subagent output is skipped, and each
 message is spoken once even if the turn ends twice.
 
 What gets stripped before speaking: fenced and indented code, tables, link URLs,
@@ -100,6 +105,8 @@ and every one exits 0 even when it fails. Failures land in `~/.earshot/earshot.l
 | `rate` | `190` | Words per minute. |
 | `max_chars` | `700` | Stop after this much, at a sentence boundary. |
 | `truncate` | `true` | `false` speaks the whole answer; `max_chars` is kept either way. |
+| `narrate` | `false` | Also speak the mid-turn asides. |
+| `narrate_chars` | `200` | Asides are cut shorter than answers. |
 | `skip_code` | `true` | Drop code blocks rather than read them. |
 | `shorten_paths` | `true` | `/Users/me/src/thing.py` → "thing.py". |
 | `kokoro_voice` | `af_heart` | One of 54; `earshot kokoro-voices`. |

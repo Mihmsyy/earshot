@@ -1,5 +1,5 @@
 {
-  "description": "Speaks Claude's answer aloud through the macOS `say` command when a turn ends, reading the last prose message from the session transcript with code blocks, tables and links stripped out. Silent unless earshot is switched on (`/earshot` or `earshot on`), and it speaks each message once. Stops the speech when a new prompt is submitted and when the session ends, so it never talks over you. No hook reads, approves or changes a tool call, and none can block a turn: every one exits successfully even when it fails.",
+  "description": "Speaks Claude's answer aloud through the macOS `say` command when a turn ends, reading the last prose message from the session transcript with code blocks, tables and links stripped out. Silent unless earshot is switched on (`/earshot` or `earshot on`), and it speaks each message once. With narration switched on (`earshot narrate on`, off by default) it also speaks the short aside before each tool call, reading it from the same transcript after the tool runs, so a long turn is not silent; it speaks each aside once and never repeats the final answer. Stops the speech when a new prompt is submitted and when the session ends, so it never talks over you. No hook reads, approves or changes a tool call, and none can block a turn: every one exits successfully even when it fails.",
   "hooks": {
     "Stop": [
       {
@@ -30,6 +30,18 @@
             "type": "command",
             "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/earshot.py\" hush-hook || true",
             "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/earshot.py\" narrate-hook || true",
+            "timeout": 10,
+            "async": true
           }
         ]
       }

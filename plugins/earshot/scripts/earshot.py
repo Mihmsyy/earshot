@@ -4,7 +4,8 @@
 One file, two jobs:
 
   hooks   speak-hook / hush-hook  are wired to Stop and UserPromptSubmit.
-  cli     on / off / toggle / full / brief / status / voices / set / test
+  cli     on / off / toggle / narrate / full / brief / status / voices /
+          set / test
           are for humans.
 
 State lives in ~/.earshot (override with EARSHOT_HOME).
@@ -25,6 +26,7 @@ HOME = Path(os.environ.get("EARSHOT_HOME") or Path.home() / ".earshot")
 CONFIG = HOME / "config.json"
 PIDFILE = HOME / "speaking.pid"
 LASTFILE = HOME / "last-spoken"
+NARRATED = HOME / "last-narrated"
 LOGFILE = HOME / "earshot.log"
 
 DEFAULTS = {
@@ -32,6 +34,8 @@ DEFAULTS = {
     "voice": None,          # None = system voice; see `earshot voices`
     "rate": 190,            # words per minute
     "max_chars": 700,       # stop speaking past this, at a sentence boundary
+    "narrate": False,       # also speak the mid-turn preambles
+    "narrate_chars": 200,   # they are asides; keep them short
     "truncate": True,       # False speaks the whole answer; max_chars is kept either way
     "shorten_paths": True,  # /Users/me/src/thing.py -> "thing.py"
     "skip_code": True,      # drop fenced blocks instead of reading them
@@ -42,8 +46,8 @@ DEFAULTS = {
     "debug": False,         # log the raw hook payload
 }
 
-BOOLS = {"enabled", "shorten_paths", "skip_code", "debug", "truncate"}
-INTS = {"rate", "max_chars"}
+BOOLS = {"enabled", "shorten_paths", "skip_code", "debug", "truncate", "narrate"}
+INTS = {"rate", "max_chars", "narrate_chars"}
 FLOATS = {"wait_secs", "kokoro_speed"}
 ENGINES = ("say", "kokoro")
 TRUTHY = ("1", "true", "yes", "on")
@@ -208,6 +212,36 @@ def pick_answer(rows: list[dict]) -> tuple[str, str] | None:
             continue
         msg = rec.get("message") or {}
         if msg.get("stop_reason") != "end_turn":
+            continue
+        blocks = msg.get("content") or []
+        if not isinstance(blocks, list):
+            continue
+        parts = [
+            b.get("text", "")
+            for b in blocks
+            if isinstance(b, dict) and b.get("type") == "text" and b.get("text", "").strip()
+        ]
+        if parts:
+            return rec.get("uuid") or "", "\n\n".join(parts)
+    return None
+
+
+def pick_narration(rows: list[dict]) -> tuple[str, str] | None:
+    """The newest mid-turn aside: an assistant record whose stop_reason is
+    `tool_use` but which still carries prose. That is the "Now the core
+    script." that precedes a tool call -- the opposite of what pick_answer
+    wants, and the only running commentary available while a turn is still
+    going."""
+    start = 0
+    for i, rec in enumerate(rows):
+        if rec.get("type") == "user":
+            start = i + 1
+
+    for rec in reversed(rows[start:]):
+        if rec.get("type") != "assistant" or rec.get("isSidechain"):
+            continue
+        msg = rec.get("message") or {}
+        if msg.get("stop_reason") != "tool_use":
             continue
         blocks = msg.get("content") or []
         if not isinstance(blocks, list):
@@ -514,6 +548,44 @@ def speak_hook() -> int:
     return 0
 
 
+def narrate_hook() -> int:
+    """Speak the preamble before a tool call, so a long turn is not silent.
+
+    Runs after every tool call, so it never polls: if the newest aside is one
+    already spoken, say nothing and get out of the way.
+    """
+    cfg = load()
+    if not cfg.get("enabled") or not cfg.get("narrate"):
+        return 0
+    data = hook_input()
+    path = data.get("transcript_path")
+    if not path:
+        return 0
+
+    found = pick_narration(tail_records(Path(path)))
+    if not found:
+        return 0
+    uuid, raw = found
+
+    for seen in (NARRATED, LASTFILE):
+        try:
+            if seen.read_text().strip() == uuid:
+                return 0
+        except Exception:
+            pass
+
+    text = trim(clean(raw, cfg), int(cfg.get("narrate_chars") or 0))
+    if not text:
+        return 0
+
+    hush()
+    speak(text, cfg)
+    HOME.mkdir(parents=True, exist_ok=True)
+    NARRATED.write_text(uuid)
+    log(f"narrated {len(text)} chars")
+    return 0
+
+
 def hush_hook() -> int:
     if load().get("enabled"):
         hush()
@@ -537,6 +609,8 @@ def show(cfg: dict) -> None:
         print(f"  mode         BRIEF (cuts at max_chars={cfg.get('max_chars')})")
     else:
         print(f"  mode         FULL (speaks entire answers; max_chars={cfg.get('max_chars')} saved)")
+    print(f"  narrate      {'on' if cfg.get('narrate') else 'off'}"
+          + (f" (<= {cfg.get('narrate_chars')} chars)" if cfg.get("narrate") else ""))
     print(f"  skip_code    {cfg.get('skip_code')}")
     print(f"  shorten_paths {cfg.get('shorten_paths')}")
     print(f"  config       {CONFIG}")
@@ -550,6 +624,8 @@ def main(argv: list[str]) -> int:
         return speak_hook()
     if cmd == "hush-hook":
         return hush_hook()
+    if cmd == "narrate-hook":
+        return narrate_hook()
 
     cfg = load()
 
@@ -559,6 +635,20 @@ def main(argv: list[str]) -> int:
         print(f"earshot is {'on' if cfg['enabled'] else 'off'}")
         if not cfg["enabled"]:
             hush()
+        return 0
+
+    if cmd == "narrate":
+        if rest and rest[0].lower() in TRUTHY + FALSEY:
+            cfg["narrate"] = rest[0].lower() in TRUTHY
+            save(cfg)
+        elif rest:
+            print(f"narrate wants on or off, not {rest[0]!r}", file=sys.stderr)
+            return 2
+        else:
+            cfg["narrate"] = not cfg.get("narrate")
+            save(cfg)
+        print("narration " + ("on: mid-turn preambles will be spoken too"
+                              if cfg["narrate"] else "off: only the final answer"))
         return 0
 
     if cmd in ("full", "brief"):
