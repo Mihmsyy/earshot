@@ -96,11 +96,39 @@ earshot set max_chars 400
 
 ## Make it sound less like 2005
 
-The stock voices are the old ones. macOS has far better free voices that `say`
-will use once downloaded: **System Settings → Accessibility → Spoken Content →
-System Voice → Manage Voices**, then pick an *Enhanced* or *Premium* English
-voice. Point earshot at it with `earshot set voice "<name>"` — `earshot voices`
-lists what you actually have.
+The voices macOS ships with are the old compact ones. The good ones are a
+download, and they are large — that size is where the naturalness lives.
+
+**System Settings → Accessibility → Spoken Content**, then the
+**System speech voice** popup → **Manage Voices…** at the *bottom of the
+popup*, under the installed voices rather than beside them. Expand English and
+tick one. On macOS 26 that pane also opens directly:
+
+```
+open "x-apple.systempreferences:com.apple.Accessibility-Settings.extension?spokenContent"
+```
+
+Worth having, for English: **Ava** (479 MB, en-US female) or **Tom** (411 MB,
+en-US male) are the premium tier and the best `say` can do. Serena, Oliver and
+Kate (133-204 MB) cover en-GB; Allison (99 MB) is a lighter en-US option.
+
+Then point earshot at it:
+
+```
+earshot voices                      # * marks the one in use
+earshot set voice "Ava (Premium)"   # pasting the locale too is fine
+```
+
+A downloaded voice appears alongside the compact one of the same name — `Ava`
+and `Ava (Premium)` are both listed, and only the second is the new one.
+
+earshot checks the name against the installed voices and suggests near misses,
+because `say` does not: hand it a voice it has never heard of and it exits 0,
+silently substituting your system voice. Nothing tells you the setting was
+ignored, so a typo costs you an afternoon.
+
+Siri's voices are not available to `say` at all, so Ava is the ceiling here.
+Past that you would be replacing `say` with a local neural engine.
 
 ## Known limits
 

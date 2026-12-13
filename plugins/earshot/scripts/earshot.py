@@ -9,6 +9,7 @@ One file, two jobs:
 State lives in ~/.earshot (override with EARSHOT_HOME).
 """
 
+import difflib
 import json
 import os
 import re
@@ -280,6 +281,54 @@ def hush() -> bool:
     return True
 
 
+# ----------------------------------------------------------------- voices
+
+LOCALE = re.compile(r"\s+[a-z]{2}(?:[_-][A-Za-z]{2,})?$")
+
+
+def installed_voices() -> list[tuple[str, str]]:
+    """(name, locale) for every voice `say` can actually use."""
+    try:
+        out = subprocess.run(
+            ["say", "-v", "?"], capture_output=True, text=True, timeout=15
+        ).stdout
+    except Exception as exc:
+        log(f"could not list voices: {exc}")
+        return []
+    voices = []
+    for line in out.splitlines():
+        line = line.split("#", 1)[0].rstrip()
+        if not line.strip():
+            continue
+        match = LOCALE.search(line)
+        if not match:
+            continue
+        voices.append((line[: match.start()].strip(), match.group(0).strip()))
+    return voices
+
+
+def resolve_voice(wanted: str) -> tuple[str | None, list[str]]:
+    """Canonical name for `wanted`, or None plus some suggestions.
+
+    Tolerates a whole line pasted out of `earshot voices`, locale and all,
+    because that is the obvious thing to do and it used to fail silently.
+    """
+    wanted = " ".join(wanted.split())
+    stripped = LOCALE.sub("", wanted).strip()
+    names = [n for n, _ in installed_voices()]
+    if not names:
+        return wanted, []  # cannot check; take it on trust
+    for candidate in (wanted, stripped):
+        for name in names:
+            if name.lower() == candidate.lower():
+                return name, []
+    needle = stripped.split("(")[0].strip().lower()
+    close = [n for n in names if needle and (needle in n.lower() or n.lower() in needle)]
+    if not close:
+        close = difflib.get_close_matches(stripped, names, n=5, cutoff=0.6)
+    return None, close
+
+
 # ------------------------------------------------------------------ hooks
 
 def hook_input() -> dict:
@@ -375,11 +424,16 @@ def main(argv: list[str]) -> int:
         return 0
 
     if cmd == "voices":
-        out = subprocess.run(["say", "-v", "?"], capture_output=True, text=True).stdout
-        want = rest[0].lower() if rest else "en_"
-        for line in out.splitlines():
-            if want in line.lower():
-                print(re.sub(r"\s{2,}", "  ", line.split("#")[0].strip()))
+        want = (rest[0] if rest else "en").lower()
+        rows = [(n, loc) for n, loc in installed_voices() if want in loc.lower()]
+        if not rows:
+            rows = [(n, loc) for n, loc in installed_voices() if want in n.lower()]
+        width = max((len(n) for n, _ in rows), default=0)
+        for name, loc in rows:
+            star = " *" if name == cfg.get("voice") else "  "
+            print(f"{star}{name.ljust(width)}  {loc}")
+        if rows:
+            print('\n  earshot set voice "<name>"   (the name only; the locale is ignored)')
         return 0
 
     if cmd == "set":
@@ -398,8 +452,22 @@ def main(argv: list[str]) -> int:
             except ValueError:
                 print(f"{key} wants a number", file=sys.stderr)
                 return 2
+        elif key == "voice":
+            if value.lower() in ("", "none", "default", "system"):
+                cfg[key] = None
+            else:
+                name, close = resolve_voice(value)
+                if name is None:
+                    print(f"no installed voice called {value!r}", file=sys.stderr)
+                    if close:
+                        print("did you mean: " + ", ".join(repr(c) for c in close[:5]),
+                              file=sys.stderr)
+                    else:
+                        print("`earshot voices` lists what you have", file=sys.stderr)
+                    return 2
+                cfg[key] = name
         else:
-            cfg[key] = None if value.lower() in ("", "none", "default") else value
+            cfg[key] = value
         save(cfg)
         print(f"{key} = {cfg[key]}")
         return 0
