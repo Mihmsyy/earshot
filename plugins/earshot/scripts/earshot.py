@@ -12,6 +12,7 @@ State lives in ~/.earshot (override with EARSHOT_HOME).
 """
 
 import difflib
+import hashlib
 import json
 import os
 import shutil
@@ -27,6 +28,7 @@ CONFIG = HOME / "config.json"
 PIDFILE = HOME / "speaking.pid"
 LASTFILE = HOME / "last-spoken"
 NARRATED = HOME / "last-narrated"
+LASTTEXT = HOME / "last-text"
 LOGFILE = HOME / "earshot.log"
 
 DEFAULTS = {
@@ -224,6 +226,27 @@ def pick_answer(rows: list[dict]) -> tuple[str, str] | None:
         if parts:
             return rec.get("uuid") or "", "\n\n".join(parts)
     return None
+
+
+def digest(text: str) -> str:
+    return hashlib.sha1(text.encode("utf-8", "replace")).hexdigest()
+
+
+def mark(path: Path, value: str) -> None:
+    if not value:
+        return
+    try:
+        HOME.mkdir(parents=True, exist_ok=True)
+        path.write_text(value)
+    except Exception as exc:
+        log(f"could not write {path.name}: {exc}")
+
+
+def marked(path: Path) -> str:
+    try:
+        return path.read_text().strip()
+    except Exception:
+        return ""
 
 
 def pick_narration(rows: list[dict]) -> tuple[str, str] | None:
@@ -525,15 +548,21 @@ def speak_hook() -> int:
         log("Stop hook had no transcript_path")
         return 0
 
-    try:
-        spoken = LASTFILE.read_text().strip()
-    except Exception:
-        spoken = ""
+    # The payload carries the finished message itself, which is both exact and
+    # already flushed -- no waiting on the transcript writer, no guessing which
+    # record ended the turn. Older builds may not send it, so the poll stays as
+    # a fallback rather than being deleted.
+    raw = (data.get("last_assistant_message") or "").strip()
+    if raw:
+        uuid = data.get("prompt_id") or digest(raw)
+    else:
+        found = final_answer(path, float(cfg.get("wait_secs") or 0), marked(LASTFILE))
+        if not found:
+            return 0
+        uuid, raw = found
 
-    found = final_answer(path, float(cfg.get("wait_secs") or 0), spoken)
-    if not found:
+    if uuid and marked(LASTFILE) == uuid:
         return 0
-    uuid, raw = found
 
     text = trim(clean(raw, cfg), speak_limit(cfg))
     if not text:
@@ -541,9 +570,8 @@ def speak_hook() -> int:
 
     hush()  # never stack two voices
     speak(text, cfg)
-    if uuid:
-        HOME.mkdir(parents=True, exist_ok=True)
-        LASTFILE.write_text(uuid)
+    mark(LASTFILE, uuid)
+    mark(LASTTEXT, digest(text))
     log(f"spoke {len(text)} chars")
     return 0
 
@@ -567,21 +595,16 @@ def narrate_hook() -> int:
         return 0
     uuid, raw = found
 
-    for seen in (NARRATED, LASTFILE):
-        try:
-            if seen.read_text().strip() == uuid:
-                return 0
-        except Exception:
-            pass
+    if marked(NARRATED) == uuid:
+        return 0
 
     text = trim(clean(raw, cfg), int(cfg.get("narrate_chars") or 0))
-    if not text:
+    if not text or digest(text) == marked(LASTTEXT):
         return 0
 
     hush()
     speak(text, cfg)
-    HOME.mkdir(parents=True, exist_ok=True)
-    NARRATED.write_text(uuid)
+    mark(NARRATED, uuid)
     log(f"narrated {len(text)} chars")
     return 0
 

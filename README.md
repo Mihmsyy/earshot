@@ -72,7 +72,7 @@ earshot toggle
 
 | Hook | Does |
 | --- | --- |
-| `Stop` | Reads the last prose message from the session transcript, strips it down to speech, spawns `say` detached, and exits. |
+| `Stop` | Takes the finished message from the hook payload (falling back to the transcript), strips it down to speech, spawns the engine detached, and exits. |
 | `UserPromptSubmit` | Kills that `say` so it never talks over your next prompt. |
 | `SessionEnd` | Same, on the way out. |
 | `PostToolUse` | With `narrate` on, speaks the aside before a tool call. Off by default. |
@@ -93,6 +93,22 @@ items gain a full stop so `say` pauses between them.
 Nothing here can break a session. No hook reads, approves or alters a tool call,
 and every one exits 0 even when it fails. Failures land in `~/.earshot/earshot.log`.
 
+## A hotkey to shut it up
+
+Submitting a new prompt stops the speech, and `earshot hush` stops it from any
+terminal. Neither helps when the voice is reading a wall of text at you and
+the terminal is not focused.
+
+Claude Code cannot bind this: `keybindings.json` maps keys to a fixed set of
+built-in actions, and there is no action that runs a command. macOS can, and
+the result is better anyway -- it works whatever has focus:
+
+1. **Shortcuts.app** -> new shortcut -> add a **Run Shell Script** action
+2. Script: `$HOME/.local/bin/earshot hush` (or wherever `which earshot` points)
+3. **Shortcut Details** -> **Add Keyboard Shortcut** -> pick one, e.g. `^⌥⌘H`
+
+One global key, instant silence, no dependencies.
+
 ## Settings
 
 `~/.earshot/config.json`, written by `earshot set`:
@@ -111,7 +127,7 @@ and every one exits 0 even when it fails. Failures land in `~/.earshot/earshot.l
 | `shorten_paths` | `true` | `/Users/me/src/thing.py` → "thing.py". |
 | `kokoro_voice` | `af_heart` | One of 54; `earshot kokoro-voices`. |
 | `kokoro_speed` | `1.0` | Multiplier, not wpm. |
-| `wait_secs` | `4.0` | How long to wait for the answer to reach the transcript. |
+| `wait_secs` | `4.0` | Transcript-fallback poll budget; unused when the payload carries the message. |
 
 ```
 earshot set voice Samantha
